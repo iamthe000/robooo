@@ -105,6 +105,96 @@ let scene, camera, renderer, controls;
     // Post-processing
     let composer, bloomPass;
     
+    // Shared geometries/materials. Identical shapes used to be re-created for
+    // every block, enemy, HUD cube and bullet, and bullet geometry/material
+    // was never disposed. Sharing them changes neither appearance nor
+    // behaviour; per-cube materials stay separate because hit flashes and
+    // damage colours mutate them.
+    const CUBE_GEOMETRY = new THREE.BoxGeometry(1, 1, 1);
+    const CUBE_EDGES_GEOMETRY = new THREE.EdgesGeometry(CUBE_GEOMETRY);
+    const EDGE_MATERIAL = new THREE.LineBasicMaterial({ color: 0x000000, linewidth: 2 });
+    const MONITOR_EDGE_MATERIAL = new THREE.LineBasicMaterial({ color: 0x000000, linewidth: 1 });
+    const ENGINE_CONE_GEOMETRY = new THREE.ConeGeometry(0.3, 0.5, 8);
+    const ENGINE_CONE_MATERIAL = new THREE.MeshBasicMaterial({ color: 0x222222 });
+    const TURRET_BARREL_GEOMETRY = new THREE.CylinderGeometry(0.1, 0.1, 0.8, 8);
+    const STEEL_MATERIAL = new THREE.MeshStandardMaterial({ color: 0xaaaaaa, metalness: 0.8 });
+    const TRIPLE_BARREL_GEOMETRY = new THREE.CylinderGeometry(0.08, 0.08, 0.8, 8);
+    const CANNON_HOUSING_GEOMETRY = new THREE.BoxGeometry(0.8, 0.5, 0.8);
+    const CANNON_HOUSING_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x333333, metalness: 0.7, roughness: 0.4 });
+    const CANNON_BARREL_GEOMETRY = new THREE.CylinderGeometry(0.12, 0.12, 1.4, 16);
+    const BLACK_METAL_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x111111, metalness: 0.9, roughness: 0.2 });
+    const CANNON_SLEEVE_GEOMETRY = new THREE.CylinderGeometry(0.16, 0.16, 0.4, 16);
+    const MISSILE_POD_GEOMETRY = new THREE.BoxGeometry(0.6, 0.6, 0.8);
+    const MISSILE_POD_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x444444, metalness: 0.6, roughness: 0.4 });
+    const MISSILE_TUBE_GEOMETRY = new THREE.CylinderGeometry(0.12, 0.12, 0.2, 8);
+    const MISSILE_TUBE_MATERIAL = new THREE.MeshBasicMaterial({ color: 0x111111 });
+    const WAVE_BARREL_GEOMETRY = new THREE.CylinderGeometry(0.35, 0.35, 1.4, 8);
+    const WAVE_RING_GEOMETRY = new THREE.CylinderGeometry(0.36, 0.36, 0.05, 8);
+    const WAVE_RING_MATERIAL = new THREE.MeshBasicMaterial({ color: 0x00ffff });
+    const WAVE_HOUSING_GEOMETRY = new THREE.BoxGeometry(0.8, 0.6, 0.8);
+    const WAVE_HOUSING_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x004444, metalness: 0.6, roughness: 0.4 });
+    const INTERCEPTOR_BASE_GEOMETRY = new THREE.CylinderGeometry(0.3, 0.3, 0.2, 8);
+    const INTERCEPTOR_BASE_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x334433, metalness: 0.6 });
+    const INTERCEPTOR_DOME_GEOMETRY = new THREE.SphereGeometry(0.25, 16, 16, 0, Math.PI * 2, 0, Math.PI * 0.5);
+    const INTERCEPTOR_DOME_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x00ffaa, emissive: 0x004422, roughness: 0.2, metalness: 0.8 });
+    const INTERCEPTOR_BARREL_GEOMETRY = new THREE.CylinderGeometry(0.04, 0.04, 0.6, 6);
+    const INTERCEPTOR_BARREL_MATERIAL = new THREE.MeshStandardMaterial({ color: 0x111111 });
+    // Bullets are tiny on screen, so the default sphere tessellation (32x16)
+    // was far denser than needed; 8x6 is visually indistinguishable here.
+    const BULLET_GEOMETRY = new THREE.SphereGeometry(0.3, 8, 6);
+    const TRIPLE_BULLET_GEOMETRY = new THREE.SphereGeometry(0.2, 8, 6);
+    const CANNON_SHELL_GEOMETRY = new THREE.SphereGeometry(0.35, 8, 8);
+    const MISSILE_GEOMETRY = new THREE.BoxGeometry(0.2, 0.2, 0.6);
+    const INTERCEPTOR_BULLET_GEOMETRY = new THREE.SphereGeometry(0.15, 4, 4);
+    const bulletMaterials = {};
+    function bulletMaterial(color) {
+        if (!bulletMaterials[color]) {
+            bulletMaterials[color] = new THREE.MeshBasicMaterial({ color: color });
+        }
+        return bulletMaterials[color];
+    }
+    // Dead particles are pooled and reused instead of allocating a new
+    // mesh/material for every spark, smoke puff and explosion fragment.
+    let particlePool = [];
+    let lastAmmoHtml = '';
+    let lastWaveStyleKey = '';
+
+    // Bloom post-processing is only used by the HIGH/PRO graphics profiles
+    // in battle, so its scripts load on demand instead of on every visit.
+    // Until they arrive, rendering falls back to the plain renderer (the
+    // render path already checks for composer), then bloom takes over.
+    const BLOOM_SCRIPT_URLS = [
+        'https://unpkg.com/three@0.128.0/examples/js/shaders/CopyShader.js',
+        'https://unpkg.com/three@0.128.0/examples/js/shaders/LuminosityHighPassShader.js',
+        'https://unpkg.com/three@0.128.0/examples/js/postprocessing/EffectComposer.js',
+        'https://unpkg.com/three@0.128.0/examples/js/postprocessing/RenderPass.js',
+        'https://unpkg.com/three@0.128.0/examples/js/postprocessing/ShaderPass.js',
+        'https://unpkg.com/three@0.128.0/examples/js/postprocessing/UnrealBloomPass.js'
+    ];
+    let bloomScriptsPromise = null;
+    function ensureBloomComposer() {
+        if (composer || bloomScriptsPromise) return;
+        bloomScriptsPromise = BLOOM_SCRIPT_URLS.reduce((chain, url) => chain.then(() => new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = url;
+            script.onload = resolve;
+            script.onerror = reject;
+            document.head.appendChild(script);
+        })), Promise.resolve()).then(() => {
+            const renderScene = new THREE.RenderPass(scene, camera);
+            bloomPass = new THREE.UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+            bloomPass.threshold = 0.5; // Only glow if color > 0.5
+            bloomPass.strength = 1.5;
+            bloomPass.radius = 0.4;
+            composer = new THREE.EffectComposer(renderer);
+            composer.addPass(renderScene);
+            composer.addPass(bloomPass);
+        }).catch(e => {
+            console.error('Bloom load failed:', e);
+            bloomScriptsPromise = null;
+        });
+    }
+
     init();
     animate();
 
@@ -116,12 +206,11 @@ let scene, camera, renderer, controls;
         
         if (candidates.length === 0) return;
         
-        const geometry = new THREE.BoxGeometry(1, 1, 1);
-        const material = new THREE.MeshStandardMaterial({ 
+        const material = new THREE.MeshStandardMaterial({
             roughness: 0.3, metalness: 0.5
         });
-        
-        instancedMesh = new THREE.InstancedMesh(geometry, material, candidates.length);
+
+        instancedMesh = new THREE.InstancedMesh(CUBE_GEOMETRY, material, candidates.length);
         instancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage); 
         
         const dummy = new THREE.Object3D();
@@ -196,16 +285,8 @@ let scene, camera, renderer, controls;
         renderer.setSize(window.innerWidth, window.innerHeight);
         document.getElementById('canvas-container').appendChild(renderer.domElement);
 
-        // Bloom Setup
-        const renderScene = new THREE.RenderPass(scene, camera);
-        bloomPass = new THREE.UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
-        bloomPass.threshold = 0.5; // Only glow if color > 0.5
-        bloomPass.strength = 1.5;
-        bloomPass.radius = 0.4;
-
-        composer = new THREE.EffectComposer(renderer);
-        composer.addPass(renderScene);
-        composer.addPass(bloomPass);
+        // Bloom scripts load on demand (HIGH/PRO only); see ensureBloomComposer.
+        if (currentGraphics.bloom) ensureBloomComposer();
 
         controls = new THREE.OrbitControls(camera, renderer.domElement);
         controls.enableDamping = true;
@@ -231,7 +312,7 @@ let scene, camera, renderer, controls;
         scene.add(gridHelper);
 
         ghostMesh = new THREE.Mesh(
-            new THREE.BoxGeometry(1, 1, 1),
+            CUBE_GEOMETRY,
             new THREE.MeshBasicMaterial({ color: 0x00ff00, transparent: true, opacity: 0.5 })
         );
         ghostMesh.visible = false;
@@ -266,6 +347,7 @@ let scene, camera, renderer, controls;
             renderer.setPixelRatio(Math.min(window.devicePixelRatio, currentGraphics.pixelRatio || 2));
             renderer.setSize(window.innerWidth, window.innerHeight);
             if (composer) composer.setSize(window.innerWidth, window.innerHeight);
+            if (currentGraphics.bloom) ensureBloomComposer();
             createSpaceDust();
         });
 
@@ -330,15 +412,15 @@ let scene, camera, renderer, controls;
 
     function createMonitorShip() {
         // Clear previous monitor
-        while(monitorGroup.children.length > 0){ 
-            monitorGroup.remove(monitorGroup.children[0]); 
+        while(monitorGroup.children.length > 0){
+            const old = monitorGroup.children[0];
+            monitorGroup.remove(old);
+            if (old.material) old.material.dispose();
         }
         monitorCubes = [];
 
         // Create simplified clone of the ship
         // We use BasicMaterial for clear visibility of damage states
-        const geometry = new THREE.BoxGeometry(1, 1, 1);
-        
         cubes.forEach(c => {
             const material = new THREE.MeshBasicMaterial({ 
                 color: 0x00ffff, // Default healthy color (Cyan)
@@ -347,7 +429,7 @@ let scene, camera, renderer, controls;
                 opacity: 0.8
             });
             
-            const mCube = new THREE.Mesh(geometry, material);
+            const mCube = new THREE.Mesh(CUBE_GEOMETRY, material);
             mCube.position.copy(c.position);
             mCube.quaternion.copy(c.quaternion); // Match rotation for turrets/engines if we add shape details later
             
@@ -358,8 +440,7 @@ let scene, camera, renderer, controls;
             };
             
             // Add edges for definition
-            const edges = new THREE.EdgesGeometry(geometry);
-            const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x000000, linewidth: 1 }));
+            const line = new THREE.LineSegments(CUBE_EDGES_GEOMETRY, MONITOR_EDGE_MATERIAL);
             mCube.add(line);
 
             monitorGroup.add(mCube);
@@ -1116,7 +1197,6 @@ let scene, camera, renderer, controls;
 
         if(blockMap.has(key)) return;
 
-        const geometry = new THREE.BoxGeometry(1, 1, 1);
         let color = 0x00ccff;
         let emissive = 0x000000;
 
@@ -1137,7 +1217,7 @@ let scene, camera, renderer, controls;
             color: color, roughness: 0.3, metalness: 0.5, emissive: emissive
         });
         
-        const cube = new THREE.Mesh(geometry, material);
+        const cube = new THREE.Mesh(CUBE_GEOMETRY, material);
         cube.position.set(x, y, z);
         
         let hp = 3;
@@ -1153,21 +1233,20 @@ let scene, camera, renderer, controls;
             origColor: color
         };
 
-        const edges = new THREE.EdgesGeometry(geometry);
-        const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x000000, linewidth: 2 }));
+        const line = new THREE.LineSegments(CUBE_EDGES_GEOMETRY, EDGE_MATERIAL);
         cube.add(line);
 
         if (type === 'engine' || type === 'turret') {
             let partGeo, partMat, offsetNum;
             if(type === 'engine') {
-                partGeo = new THREE.ConeGeometry(0.3, 0.5, 8);
-                partMat = new THREE.MeshBasicMaterial({ color: 0x222222 });
+                partGeo = ENGINE_CONE_GEOMETRY;
+                partMat = ENGINE_CONE_MATERIAL;
                 offsetNum = 0.3;
                 cube.userData.isEngine = true;
                 cube.userData.thrustDir = direction;
             } else {
-                partGeo = new THREE.CylinderGeometry(0.1, 0.1, 0.8, 8);
-                partMat = new THREE.MeshStandardMaterial({ color: 0xaaaaaa, metalness: 0.8 });
+                partGeo = TURRET_BARREL_GEOMETRY;
+                partMat = STEEL_MATERIAL;
                 offsetNum = 0.4;
                 cube.userData.isTurret = true;
                 cube.userData.fireDir = direction;
@@ -1191,8 +1270,8 @@ let scene, camera, renderer, controls;
             group.setRotationFromQuaternion(quaternion);
             group.position.add(direction.clone().multiplyScalar(0.2)); 
             
-            const partGeo = new THREE.CylinderGeometry(0.08, 0.08, 0.8, 8);
-            const partMat = new THREE.MeshStandardMaterial({ color: 0xaaaaaa, metalness: 0.8 });
+            const partGeo = TRIPLE_BARREL_GEOMETRY;
+            const partMat = STEEL_MATERIAL;
             
             const positions = [
                 {x: 0, y: 0.2, z: -0.15},
@@ -1220,15 +1299,15 @@ let scene, camera, renderer, controls;
             group.position.add(direction.clone().multiplyScalar(0.2)); 
             
             // Turret Housing
-            const housingGeo = new THREE.BoxGeometry(0.8, 0.5, 0.8);
-            const housingMat = new THREE.MeshStandardMaterial({ color: 0x333333, metalness: 0.7, roughness: 0.4 });
+            const housingGeo = CANNON_HOUSING_GEOMETRY;
+            const housingMat = CANNON_HOUSING_MATERIAL;
             const housing = new THREE.Mesh(housingGeo, housingMat);
             housing.position.y = 0.25;
             group.add(housing);
 
             // Triple Barrels
-            const barrelGeo = new THREE.CylinderGeometry(0.12, 0.12, 1.4, 16);
-            const barrelMat = new THREE.MeshStandardMaterial({ color: 0x111111, metalness: 0.9, roughness: 0.2 });
+            const barrelGeo = CANNON_BARREL_GEOMETRY;
+            const barrelMat = BLACK_METAL_MATERIAL;
             
             const offsets = [-0.25, 0, 0.25];
             offsets.forEach(offX => {
@@ -1237,7 +1316,7 @@ let scene, camera, renderer, controls;
                 group.add(barrel);
 
                 // Barrel Mount/Sleeve
-                const sleeveGeo = new THREE.CylinderGeometry(0.16, 0.16, 0.4, 16);
+                const sleeveGeo = CANNON_SLEEVE_GEOMETRY;
                 const sleeve = new THREE.Mesh(sleeveGeo, housingMat);
                 sleeve.position.set(offX, 0.4, 0);
                 group.add(sleeve);
@@ -1260,14 +1339,14 @@ let scene, camera, renderer, controls;
             group.position.add(direction.clone().multiplyScalar(0.2)); 
             
             // Pod Body
-            const podGeo = new THREE.BoxGeometry(0.6, 0.6, 0.8);
-            const podMat = new THREE.MeshStandardMaterial({ color: 0x444444, metalness: 0.6, roughness: 0.4 });
+            const podGeo = MISSILE_POD_GEOMETRY;
+            const podMat = MISSILE_POD_MATERIAL;
             const pod = new THREE.Mesh(podGeo, podMat);
             group.add(pod);
 
             // Tubes (2x2)
-            const tubeGeo = new THREE.CylinderGeometry(0.12, 0.12, 0.2, 8);
-            const tubeMat = new THREE.MeshBasicMaterial({ color: 0x111111 });
+            const tubeGeo = MISSILE_TUBE_GEOMETRY;
+            const tubeMat = MISSILE_TUBE_MATERIAL;
             
             const offsets = [
                 {x: -0.15, y: 0.15}, {x: 0.15, y: 0.15},
@@ -1300,15 +1379,15 @@ let scene, camera, renderer, controls;
             group.position.add(direction.clone().multiplyScalar(0.0)); 
 
             // Heavy Barrel
-            const barrelGeo = new THREE.CylinderGeometry(0.35, 0.35, 1.4, 8);
-            const barrelMat = new THREE.MeshStandardMaterial({ color: 0x111111, metalness: 0.9, roughness: 0.2 });
+            const barrelGeo = WAVE_BARREL_GEOMETRY;
+            const barrelMat = BLACK_METAL_MATERIAL;
             const barrel = new THREE.Mesh(barrelGeo, barrelMat);
             barrel.position.y = 0.2; // Stick out
             group.add(barrel);
 
             // Emissive Core/Rings
-            const ringGeo = new THREE.CylinderGeometry(0.36, 0.36, 0.05, 8);
-            const ringMat = new THREE.MeshBasicMaterial({ color: 0x00ffff }); 
+            const ringGeo = WAVE_RING_GEOMETRY;
+            const ringMat = WAVE_RING_MATERIAL; 
             
             [-0.3, 0.0, 0.3, 0.6].forEach(y => {
                 const ring = new THREE.Mesh(ringGeo, ringMat);
@@ -1317,8 +1396,8 @@ let scene, camera, renderer, controls;
             });
 
             // Techy Housing
-            const housingGeo = new THREE.BoxGeometry(0.8, 0.6, 0.8);
-            const housingMat = new THREE.MeshStandardMaterial({ color: 0x004444, metalness: 0.6, roughness: 0.4 });
+            const housingGeo = WAVE_HOUSING_GEOMETRY;
+            const housingMat = WAVE_HOUSING_MATERIAL;
             const housing = new THREE.Mesh(housingGeo, housingMat);
             housing.position.y = -0.2;
             group.add(housing);
@@ -1338,21 +1417,21 @@ let scene, camera, renderer, controls;
             group.position.add(direction.clone().multiplyScalar(0.3)); 
             
             // Base
-            const baseGeo = new THREE.CylinderGeometry(0.3, 0.3, 0.2, 8);
-            const baseMat = new THREE.MeshStandardMaterial({ color: 0x334433, metalness: 0.6 });
+            const baseGeo = INTERCEPTOR_BASE_GEOMETRY;
+            const baseMat = INTERCEPTOR_BASE_MATERIAL;
             const base = new THREE.Mesh(baseGeo, baseMat);
             group.add(base);
 
             // Dome/Radar
-            const domeGeo = new THREE.SphereGeometry(0.25, 16, 16, 0, Math.PI * 2, 0, Math.PI * 0.5);
-            const domeMat = new THREE.MeshStandardMaterial({ color: 0x00ffaa, emissive: 0x004422, roughness: 0.2, metalness: 0.8 });
+            const domeGeo = INTERCEPTOR_DOME_GEOMETRY;
+            const domeMat = INTERCEPTOR_DOME_MATERIAL;
             const dome = new THREE.Mesh(domeGeo, domeMat);
             dome.position.y = 0.1;
             group.add(dome);
             
             // Small barrels (CIWS style)
-            const barrelGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.6, 6);
-            const barrelMat = new THREE.MeshStandardMaterial({ color: 0x111111 });
+            const barrelGeo = INTERCEPTOR_BARREL_GEOMETRY;
+            const barrelMat = INTERCEPTOR_BARREL_MATERIAL;
             const barrel = new THREE.Mesh(barrelGeo, barrelMat);
             barrel.rotation.x = Math.PI / 4; // Angled up slightly
             barrel.position.set(0, 0.3, 0.2);
@@ -2010,9 +2089,9 @@ let scene, camera, renderer, controls;
                 }
 
                 if(p.userData.life <= 0){ 
-                    scene.remove(p); 
-                    p.material.dispose();
-                    particles.splice(i,1); 
+                    scene.remove(p);
+                    particlePool.push(p);
+                    particles.splice(i,1);
                 }
             });
             
@@ -2245,8 +2324,8 @@ let scene, camera, renderer, controls;
                 if (isCannon) {
                     const spawnPos = c.position.clone().applyMatrix4(firingGroup.matrixWorld).add(fireDir.clone().multiplyScalar(1.0));
                     
-                    const shellGeo = new THREE.SphereGeometry(0.35, 8, 8);
-                    const shellMat = new THREE.MeshBasicMaterial({ color: 0xffddaa }); // Hot metal
+                    const shellGeo = CANNON_SHELL_GEOMETRY;
+                    const shellMat = bulletMaterial(0xffddaa); // Hot metal
                     const shell = new THREE.Mesh(shellGeo, shellMat);
                     shell.position.copy(spawnPos);
                     
@@ -2284,8 +2363,8 @@ let scene, camera, renderer, controls;
                     c.userData.reloadTimer = c.userData.missileReloadTime; // Set reload timer
 
                     const spawnPos = c.position.clone().applyMatrix4(firingGroup.matrixWorld).add(fireDir.clone().multiplyScalar(0.6));
-                    const missileGeo = new THREE.BoxGeometry(0.2, 0.2, 0.6);
-                    const missile = new THREE.Mesh(missileGeo, new THREE.MeshBasicMaterial({ color: color }));
+                    const missileGeo = MISSILE_GEOMETRY;
+                    const missile = new THREE.Mesh(missileGeo, bulletMaterial(color));
                     missile.position.copy(spawnPos);
                     
                     // Spread logic
@@ -2327,7 +2406,7 @@ let scene, camera, renderer, controls;
                          const worldOffset = off.clone().applyQuaternion(worldQ);
                          const spawnPos = c.position.clone().applyMatrix4(firingGroup.matrixWorld).add(worldOffset);
                          
-                         const bullet = new THREE.Mesh(new THREE.SphereGeometry(0.2), new THREE.MeshBasicMaterial({ color: color }));
+                         const bullet = new THREE.Mesh(TRIPLE_BULLET_GEOMETRY, bulletMaterial(color));
                          bullet.position.copy(spawnPos);
                          bullet.userData = { vel: fireDir.clone().multiplyScalar(2.0), life: 120, isPlayer: isPlayer };
                          scene.add(bullet);
@@ -2336,7 +2415,7 @@ let scene, camera, renderer, controls;
                     });
                 } else {
                     const worldPos = c.position.clone().applyMatrix4(firingGroup.matrixWorld);
-                    const bullet = new THREE.Mesh(new THREE.SphereGeometry(0.3), new THREE.MeshBasicMaterial({ color: color }));
+                    const bullet = new THREE.Mesh(BULLET_GEOMETRY, bulletMaterial(color));
                     bullet.position.copy(worldPos).add(fireDir.clone().multiplyScalar(0.8));
                     bullet.userData = { vel: fireDir.multiplyScalar(2.0), life: 120, isPlayer: isPlayer };
                     scene.add(bullet);
@@ -2348,16 +2427,13 @@ let scene, camera, renderer, controls;
     }
     
     function createParticle(pos, dir, color=0xffaa00, size=0.2, life=20, type='normal') {
-        let material;
-        if (type === 'normal') {
-            // Bright unlit material for bloom (sparks, debris)
-            material = new THREE.MeshBasicMaterial({color:color, transparent:true, opacity:1.0});
-        } else {
-            // Standard particles (smoke)
-            material = new THREE.MeshBasicMaterial({color:color, transparent:true, opacity:0.8});
+        let elm = particlePool.pop();
+        if (!elm) {
+            elm = new THREE.Mesh(PARTICLE_GEOMETRY, new THREE.MeshBasicMaterial({ transparent: true }));
         }
-        
-        const elm = new THREE.Mesh(PARTICLE_GEOMETRY, material);
+        elm.material.color.setHex(color);
+        elm.material.opacity = (type === 'normal') ? 1.0 : 0.8;
+        elm.visible = true;
         elm.position.copy(pos);
         elm.scale.set(size, size, size);
         
@@ -2450,7 +2526,6 @@ let scene, camera, renderer, controls;
         const blocks = enemyRobotLayout || getEnemyLayout(currentDifficulty.enemyType);
 
         blocks.forEach(b => {
-            const geometry = new THREE.BoxGeometry(1, 1, 1);
             let color = b.color ?? 0xff0000;
             let emissive = 0x330000;
 
@@ -2464,7 +2539,7 @@ let scene, camera, renderer, controls;
                 color: color, roughness: 0.3, metalness: 0.5, emissive: emissive
             });
             
-            const cube = new THREE.Mesh(geometry, material);
+            const cube = new THREE.Mesh(CUBE_GEOMETRY, material);
             cube.position.set(b.x, b.y, b.z);
             
             let hp = 3;
@@ -2477,13 +2552,12 @@ let scene, camera, renderer, controls;
                 maxHp: hp
             };
 
-            const edges = new THREE.EdgesGeometry(geometry);
-            const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x000000, linewidth: 2 }));
+            const line = new THREE.LineSegments(CUBE_EDGES_GEOMETRY, EDGE_MATERIAL);
             cube.add(line);
 
             if (b.type === 'engine') {
-                const partGeo = new THREE.ConeGeometry(0.3, 0.5, 8);
-                const partMat = new THREE.MeshBasicMaterial({ color: 0x222222 });
+                const partGeo = ENGINE_CONE_GEOMETRY;
+                const partMat = ENGINE_CONE_MATERIAL;
                 const offsetNum = 0.3;
                 cube.userData.isEngine = true;
                 cube.userData.thrustDir = b.dir;
@@ -2496,8 +2570,8 @@ let scene, camera, renderer, controls;
                 cube.add(part);
             }
             else if (b.type === 'turret') {
-                const partGeo = new THREE.CylinderGeometry(0.1, 0.1, 0.8, 8);
-                const partMat = new THREE.MeshStandardMaterial({ color: 0xaaaaaa, metalness: 0.8 });
+                const partGeo = TURRET_BARREL_GEOMETRY;
+                const partMat = STEEL_MATERIAL;
                 const offsetNum = 0.4;
                 cube.userData.isTurret = true;
                 cube.userData.fireDir = b.dir;
@@ -2522,13 +2596,13 @@ let scene, camera, renderer, controls;
                 group.setRotationFromQuaternion(quaternion);
                 group.position.add(b.dir.clone().multiplyScalar(0.2)); 
                 
-                const podGeo = new THREE.BoxGeometry(0.6, 0.6, 0.8);
-                const podMat = new THREE.MeshStandardMaterial({ color: 0x444444, metalness: 0.6, roughness: 0.4 });
+                const podGeo = MISSILE_POD_GEOMETRY;
+                const podMat = MISSILE_POD_MATERIAL;
                 const pod = new THREE.Mesh(podGeo, podMat);
                 group.add(pod);
 
-                const tubeGeo = new THREE.CylinderGeometry(0.12, 0.12, 0.2, 8);
-                const tubeMat = new THREE.MeshBasicMaterial({ color: 0x111111 });
+                const tubeGeo = MISSILE_TUBE_GEOMETRY;
+                const tubeMat = MISSILE_TUBE_MATERIAL;
                 const offsets = [
                     {x: -0.15, y: 0.15}, {x: 0.15, y: 0.15},
                     {x: -0.15, y: -0.15}, {x: 0.15, y: -0.15}
@@ -2608,7 +2682,7 @@ let scene, camera, renderer, controls;
                     const dir = target.position.clone().sub(startPos).normalize();
                     
                     // Create Bullet
-                    const bullet = new THREE.Mesh(new THREE.SphereGeometry(0.15, 4, 4), new THREE.MeshBasicMaterial({ color: 0x00ffaa }));
+                    const bullet = new THREE.Mesh(INTERCEPTOR_BULLET_GEOMETRY, bulletMaterial(0x00ffaa));
                     bullet.position.copy(startPos);
                     bullet.userData = { 
                         vel: dir.multiplyScalar(3.5), 
@@ -2889,23 +2963,33 @@ let scene, camera, renderer, controls;
             let mText = mState.reloadTimer > 0 ? "RELOAD" : mState.ammo;
             let wText = wState.reloadTimer > 0 ? "CHG" : (wState.ammo > 0 ? "RDY" : "EMPTY");
 
-            ammoDiv.innerHTML = `<span style="color:${nState.reloadTimer>0?'red':'cyan'}">NRM: ${nText}</span>` +
-                                `<span style="margin-left: 10px; color:${tState.reloadTimer>0?'red':'orange'}">TRP: ${tText}</span>` + 
+            const ammoHtml = `<span style="color:${nState.reloadTimer>0?'red':'cyan'}">NRM: ${nText}</span>` +
+                                `<span style="margin-left: 10px; color:${tState.reloadTimer>0?'red':'orange'}">TRP: ${tText}</span>` +
                                 `<span style="margin-left: 10px; color:${mState.reloadTimer>0?'red':'#9933ff'}">MSL: ${mText}</span>` +
                                 `<span style="margin-left: 10px; color:${wState.reloadTimer>0?'red':'#00ffff'}">WAV: ${wText}</span>`;
+            if (ammoHtml !== lastAmmoHtml) {
+                lastAmmoHtml = ammoHtml;
+                ammoDiv.innerHTML = ammoHtml;
+            }
 
             // Update Wave Button visuals
             const wBtn = document.getElementById('wave-btn');
             if (wBtn) {
-                if (wState.reloadTimer > 0) {
-                    const pct = 1.0 - (wState.reloadTimer / WEAPON_STATS.wave.reloadTime);
-                    wBtn.style.background = `linear-gradient(to top, rgba(0,255,255,0.1) ${pct*100}%, rgba(50,0,0,0.5) ${pct*100}%)`;
-                    wBtn.style.borderColor = '#550000';
-                    wBtn.style.color = '#888';
-                } else if (wState.ammo > 0) {
-                    wBtn.style.background = 'rgba(0, 255, 255, 0.2)';
-                    wBtn.style.borderColor = '#00ffff';
-                    wBtn.style.color = '#00ffff';
+                const waveStyleKey = wState.reloadTimer > 0
+                    ? 'reload:' + Math.round((1.0 - (wState.reloadTimer / WEAPON_STATS.wave.reloadTime)) * 100)
+                    : (wState.ammo > 0 ? 'ready' : 'empty');
+                if (waveStyleKey !== lastWaveStyleKey) {
+                    lastWaveStyleKey = waveStyleKey;
+                    if (wState.reloadTimer > 0) {
+                        const pct = 1.0 - (wState.reloadTimer / WEAPON_STATS.wave.reloadTime);
+                        wBtn.style.background = `linear-gradient(to top, rgba(0,255,255,0.1) ${pct*100}%, rgba(50,0,0,0.5) ${pct*100}%)`;
+                        wBtn.style.borderColor = '#550000';
+                        wBtn.style.color = '#888';
+                    } else if (wState.ammo > 0) {
+                        wBtn.style.background = 'rgba(0, 255, 255, 0.2)';
+                        wBtn.style.borderColor = '#00ffff';
+                        wBtn.style.color = '#00ffff';
+                    }
                 }
             }
         }
